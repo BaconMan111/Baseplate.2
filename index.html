@@ -1,0 +1,363 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Baseplate Tag</title>
+<style>body{margin:0;overflow:hidden;font-family:sans-serif}#info{position:fixed;top:10px;left:10px}</style>
+</head>
+<body>
+<div id="info">Open this on your Quest and press ENTER VR</div>
+<script type="importmap">
+{"imports":{"three":"https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js",
+"three/addons/":"https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/"}}
+</script>
+<script type="module">
+import * as THREE from 'three';
+import { VRButton } from 'three/addons/webxr/VRButton.js';
+
+// Settings you can change
+const ARM_LENGTH = 1.0;   // 1 = hands exactly on your controllers
+const JUMP_BOOST = 1.1;   // how far you fly after pushing off
+const MAX_SPEED = 6.5;
+const BODY_HEIGHT = 0.7;  // lowest your head can go
+const GRAVITY = 9.8;
+const HAND_SIZE = 0.07;
+const HALF = 20;          // baseplate is 40 x 40
+
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0x87ceeb);
+const camera = new THREE.PerspectiveCamera(75, innerWidth / innerHeight, 0.05, 200);
+camera.position.set(0, 1.6, 0);
+const rig = new THREE.Group();
+rig.add(camera);
+scene.add(rig);
+
+const renderer = new THREE.WebGLRenderer({ antialias: true });
+renderer.setSize(innerWidth, innerHeight);
+renderer.xr.enabled = true;
+renderer.xr.setReferenceSpaceType('local-floor');
+document.body.appendChild(renderer.domElement);
+document.body.appendChild(VRButton.createButton(renderer));
+
+scene.add(new THREE.HemisphereLight(0xffffff, 0x445544, 2.5));
+const plate = new THREE.Mesh(
+  new THREE.BoxGeometry(HALF * 2, 1, HALF * 2),
+  new THREE.MeshLambertMaterial({ color: 0x777b80 }));
+plate.position.y = -0.5;
+scene.add(plate);
+const grid = new THREE.GridHelper(HALF * 2, 40, 0x222222, 0x444444);
+grid.position.y = 0.002;
+scene.add(grid);
+
+const lambert = color => new THREE.MeshLambertMaterial({ color });
+const fur = lambert(0x2b2522), skin = lambert(0x6b5a52), metal = lambert(0x3a3f47), wood = lambert(0x7a4a24);
+function part(parent, geometry, material, x, y, z) {
+  const m = new THREE.Mesh(geometry, material);
+  m.position.set(x, y, z);
+  parent.add(m);
+  return m;
+}
+const box = (w, h, d) => new THREE.BoxGeometry(w, h, d);
+const capsule = (r, l) => new THREE.CapsuleGeometry(r, l, 4, 8);
+
+// A finger with two joints that can bend
+function finger(parent, x, y, z, side) {
+  const base = new THREE.Group(), tip = new THREE.Group();
+  base.position.set(x, y, z);
+  tip.position.z = -0.045;
+  part(base, capsule(0.014, 0.03), skin, 0, 0, -0.022).rotation.x = Math.PI / 2;
+  part(tip, capsule(0.013, 0.025), skin, 0, 0, -0.018).rotation.x = Math.PI / 2;
+  base.add(tip);
+  parent.add(base);
+  return { curl(amount) { base.rotation.y = side * amount; tip.rotation.y = side * amount * 1.2; } };
+}
+
+// side: -1 is the left hand, 1 is the right hand
+function gorillaHand(side) {
+  const group = new THREE.Group();
+  part(group, box(0.045, 0.11, 0.09), fur, side * 0.035, 0, 0.02);
+  const fingers = [0.035, 0.005, -0.025, -0.055].map(y => finger(group, side * 0.03, y, -0.025, side));
+  part(group, capsule(0.018, 0.045), skin, -side * 0.01, 0.06, 0).rotation.x = 1.1;
+  return { group, fingers };
+}
+
+// Pistol, pointing forward
+const gun = new THREE.Group();
+part(gun, box(0.035, 0.045, 0.2), metal, 0, 0.045, -0.08);
+part(gun, box(0.03, 0.11, 0.045), wood, 0, -0.025, 0.01).rotation.x = -0.2;
+part(gun, new THREE.TorusGeometry(0.025, 0.004, 6, 16), metal, 0, 0.005, -0.045).rotation.y = Math.PI / 2;
+const trigger = part(gun, box(0.008, 0.03, 0.008), metal, 0, 0.008, -0.045);
+const flash = part(gun, new THREE.SphereGeometry(0.045, 8, 6),
+  new THREE.MeshBasicMaterial({ color: 0xffdd44 }), 0, 0.045, -0.21);
+flash.visible = false;
+
+const hands = [0, 1].map(i => {
+  const grip = renderer.xr.getControllerGrip(i);
+  const aim = renderer.xr.getController(i);
+  rig.add(grip, aim);
+  const mesh = new THREE.Group();
+  const arm = part(scene, new THREE.CylinderGeometry(0.055, 0.085, 1, 10), fur, 0, 0, 0);
+  arm.visible = false;
+  const hand = { grip, aim, mesh, arm, model: null, side: 1, pad: null, held: false,
+    recoil: 0, gripped: false, velocity: new THREE.Vector3(), last: null, anchor: null, connected: false };
+  scene.add(mesh);
+  grip.addEventListener('connected', e => {
+    hand.side = e.data.handedness === 'left' ? -1 : 1;
+    hand.pad = e.data.gamepad;
+    mesh.clear();
+    hand.model = gorillaHand(hand.side);
+    mesh.add(hand.model.group);
+    hand.connected = true;
+  });
+  grip.addEventListener('disconnected', () => { if (holder === hand) dropGun(); hand.last = null; hand.connected = false; hand.anchor = null; });
+  return hand;
+});
+
+// Gorilla body (look down to see it)
+const body = new THREE.Group();
+part(body, new THREE.SphereGeometry(0.2, 16, 12), fur, 0, -0.42, 0.14).scale.set(1.35, 1.1, 0.9);
+part(body, new THREE.SphereGeometry(0.13, 16, 12), skin, 0, -0.42, 0.01).scale.set(1.2, 1, 0.5);
+part(body, new THREE.SphereGeometry(0.14, 12, 10), fur, 0, -0.62, 0.18);
+scene.add(body);
+
+// Pistol physics: it falls, bounces, lies flat and can be thrown
+const gunPoints = [[0, 0.07, -0.18], [0, 0.02, -0.18], [0, 0.07, 0.02], [0, -0.08, 0.04], [0, -0.08, 0]]
+  .flatMap(([x, y, z]) => [-0.018, 0.018].map(dx => new THREE.Vector3(x + dx, y, z)));
+const gunVelocity = new THREE.Vector3(), gunSpin = new THREE.Vector3();
+let holder = null;
+
+function resetGun() {
+  holder = null;
+  scene.add(gun);
+  gun.position.set(0.25, 0.02, -0.6);
+  gun.rotation.set(0, 0, Math.PI / 2, 'YXZ');
+  gunVelocity.set(0, 0, 0);
+  gunSpin.set(0, 0, 0);
+}
+resetGun();
+
+function pickUp(hand) {
+  holder = hand;
+  hand.mesh.add(gun);
+  gun.position.set(0, 0, 0);
+  gun.rotation.set(0, 0, 0);
+  hand.recoil = 0;
+}
+
+function dropGun() {
+  if (!holder) return;
+  scene.attach(gun);
+  gunVelocity.copy(holder.velocity).clampLength(0, 8);
+  gunSpin.set(-gunVelocity.length(), 0, 0).applyQuaternion(gun.quaternion);
+  holder = null;
+}
+
+function gunPhysics(dt) {
+  if (holder) return;
+  gunVelocity.y -= GRAVITY * dt;
+  gun.position.addScaledVector(gunVelocity, dt);
+  const spin = gunSpin.length();
+  if (spin > 0.01) gun.quaternion.premultiply(
+    new THREE.Quaternion().setFromAxisAngle(gunSpin.clone().divideScalar(spin), spin * dt));
+
+  const lowest = Math.min(...gunPoints.map(p => p.clone().applyQuaternion(gun.quaternion).y));
+  const bottom = gun.position.y + lowest;
+  if (bottom <= 0.001 && bottom > -0.5 && onPlate(gun.position)) {
+    gun.position.y -= bottom;
+    gunVelocity.y = gunVelocity.y < -1 ? -gunVelocity.y * 0.3 : 0;
+    const friction = Math.exp(-7 * dt);
+    gunVelocity.x *= friction;
+    gunVelocity.z *= friction;
+    gunSpin.multiplyScalar(Math.exp(-10 * dt));
+    // settle onto its side
+    const forward = new THREE.Vector3(0, 0, -1).applyQuaternion(gun.quaternion);
+    const flat = new THREE.Quaternion().setFromEuler(
+      new THREE.Euler(0, Math.atan2(-forward.x, -forward.z), Math.PI / 2, 'YXZ'));
+    gun.quaternion.slerp(flat, 1 - Math.exp(-10 * dt));
+  }
+  if (gun.position.y < -10) resetGun();
+}
+
+// Targets
+const targets = [-3, -1, 1, 3].map(x =>
+  part(scene, new THREE.SphereGeometry(0.25, 16, 12), lambert(0xff3355), x, 0.8, -6));
+
+// Effects
+const effects = [];
+function addEffect(object, life, speed) {
+  scene.add(object);
+  effects.push({ object, life, speed });
+}
+let audio;
+function bang() {
+  audio = audio || new AudioContext();
+  audio.resume();
+  const buffer = audio.createBuffer(1, Math.floor(audio.sampleRate * 0.15), audio.sampleRate);
+  const data = buffer.getChannelData(0);
+  for (let i = 0; i < data.length; i++) data[i] = (Math.random() * 2 - 1) * Math.pow(1 - i / data.length, 3);
+  const source = audio.createBufferSource(), volume = audio.createGain();
+  source.buffer = buffer;
+  volume.gain.value = 0.3;
+  source.connect(volume).connect(audio.destination);
+  source.start();
+}
+
+const ray = new THREE.Raycaster();
+function shoot(hand) {
+  hand.recoil = 1;
+  bang();
+  hand.pad?.hapticActuators?.[0]?.pulse(0.8, 60);
+  gun.rotation.x = 0;
+  gun.updateWorldMatrix(true, true);
+  const start = flash.getWorldPosition(new THREE.Vector3());
+  const direction = new THREE.Vector3(0, 0, -1).applyQuaternion(gun.getWorldQuaternion(new THREE.Quaternion()));
+  ray.set(start, direction);
+  const hit = ray.intersectObjects(targets.filter(t => t.visible))[0];
+  const end = hit ? hit.point : start.clone().addScaledVector(direction, 30);
+  addEffect(new THREE.Line(new THREE.BufferGeometry().setFromPoints([start, end]),
+    new THREE.LineBasicMaterial({ color: 0xffee88 })), 0.07);
+  if (!hit) return;
+  const target = hit.object;
+  target.visible = false;
+  setTimeout(() => target.visible = true, 2000);
+  for (let i = 0; i < 20; i++) {
+    const bit = new THREE.Mesh(box(0.05, 0.05, 0.05), target.material);
+    bit.position.copy(target.position);
+    addEffect(bit, 0.6, new THREE.Vector3().randomDirection().multiplyScalar(3));
+  }
+}
+
+const up = new THREE.Vector3(0, 1, 0);
+function animate(dt) {
+  const headWorld = camera.position.clone().add(rig.position);
+  const yaw = new THREE.Euler().setFromQuaternion(camera.quaternion, 'YXZ').y;
+  body.position.copy(headWorld);
+  body.rotation.y = yaw;
+  body.visible = renderer.xr.isPresenting;
+  flash.visible = false;
+
+  for (const hand of hands) {
+    hand.mesh.visible = hand.arm.visible = hand.connected;
+    if (!hand.connected) continue;
+    hand.mesh.position.copy(hand.anchor || handPosition(hand));
+    hand.mesh.quaternion.copy(hand.aim.quaternion);
+
+    if (hand.last) hand.velocity.lerp(hand.mesh.position.clone().sub(hand.last).divideScalar(dt), 0.35);
+    hand.last = hand.mesh.position.clone();
+
+    const squeeze = hand.pad?.buttons[0]?.value || 0;
+    const gripping = hand.pad?.buttons[1]?.value || 0;
+
+    // hold grip to pick up, let go to drop or throw
+    if (gripping > 0.6 && !hand.gripped) {
+      hand.gripped = true;
+      const middle = gun.localToWorld(new THREE.Vector3(0, 0, -0.05));
+      if (!holder && middle.distanceTo(hand.mesh.position) < 0.22) {
+        pickUp(hand);
+        hand.held = squeeze > 0.3;
+      }
+    } else if (gripping < 0.3) {
+      hand.gripped = false;
+      if (holder === hand) dropGun();
+    }
+
+    if (holder === hand) {
+      // first finger pulls the trigger, the others hold the pistol
+      hand.model.fingers.forEach((f, i) => f.curl(i === 0 ? 0.5 + squeeze * 0.8 : 1.5));
+      trigger.position.z = -0.045 + squeeze * 0.012;
+      if (squeeze > 0.7 && !hand.held) { hand.held = true; shoot(hand); }
+      if (squeeze < 0.3) hand.held = false;
+      flash.visible = hand.recoil > 0.7;
+      gun.rotation.x = hand.recoil * 0.35;
+      hand.recoil = Math.max(0, hand.recoil - dt * 7);
+    } else {
+      hand.model.fingers.forEach((f, i) => f.curl(0.2 + (i === 0 ? squeeze : gripping) * 1.3));
+    }
+
+    // stretch the arm from the shoulder to the wrist
+    const shoulder = new THREE.Vector3(hand.side * 0.24, -0.32, 0.12).applyAxisAngle(up, yaw).add(headWorld);
+    const wrist = new THREE.Vector3(hand.side * 0.035, 0, 0.065)
+      .applyQuaternion(hand.mesh.quaternion).add(hand.mesh.position);
+    const line = wrist.clone().sub(shoulder);
+    hand.arm.position.copy(shoulder).addScaledVector(line, 0.5);
+    hand.arm.scale.y = line.length();
+    hand.arm.quaternion.setFromUnitVectors(up, line.normalize());
+  }
+
+  gunPhysics(dt);
+
+  for (let i = effects.length - 1; i >= 0; i--) {
+    const e = effects[i];
+    e.life -= dt;
+    if (e.speed) { e.speed.y -= GRAVITY * dt; e.object.position.addScaledVector(e.speed, dt); }
+    if (e.life <= 0) {
+      scene.remove(e.object);
+      e.object.geometry.dispose();
+      effects.splice(i, 1);
+    }
+  }
+}
+
+const velocity = new THREE.Vector3();
+const before = new THREE.Vector3();
+const head = new THREE.Vector3();
+const push = new THREE.Vector3();
+const clock = new THREE.Clock();
+const onPlate = p => Math.abs(p.x) < HALF && Math.abs(p.z) < HALF;
+
+// Where a hand is in the world
+function handPosition(hand) {
+  return hand.grip.position.clone().sub(camera.position)
+    .multiplyScalar(ARM_LENGTH).add(camera.position).add(rig.position);
+}
+
+function move(dt) {
+  before.copy(rig.position);
+  velocity.y -= GRAVITY * dt;
+  rig.position.addScaledVector(velocity, dt);
+
+  push.set(0, 0, 0);
+  let touching = 0;
+  for (const hand of hands) {
+    if (!hand.connected) continue;
+    const p = handPosition(hand);
+    if (hand.anchor && p.y > HAND_SIZE + 0.01) hand.anchor = null;
+    if (!hand.anchor && p.y < HAND_SIZE && p.y > -0.5 && onPlate(p))
+      hand.anchor = new THREE.Vector3(p.x, HAND_SIZE, p.z);
+    if (hand.anchor) { push.add(hand.anchor).sub(p); touching++; }
+  }
+  if (touching) rig.position.addScaledVector(push, 1 / touching);
+
+  head.copy(camera.position).add(rig.position);
+  const grounded = head.y < BODY_HEIGHT && head.y > -0.5 && onPlate(head);
+  if (grounded) rig.position.y += BODY_HEIGHT - head.y;
+
+  if (touching) {
+    velocity.copy(rig.position).sub(before).divideScalar(dt)
+      .multiplyScalar(JUMP_BOOST).clampLength(0, MAX_SPEED);
+  } else if (grounded) {
+    velocity.y = Math.max(0, velocity.y);
+    velocity.x *= Math.exp(-8 * dt);
+    velocity.z *= Math.exp(-8 * dt);
+  }
+
+  // Fell off the edge: respawn
+  if (rig.position.y < -15) { rig.position.set(0, 0, 0); velocity.set(0, 0, 0); }
+}
+
+renderer.setAnimationLoop(() => {
+  const dt = Math.min(clock.getDelta(), 0.033);
+  if (renderer.xr.isPresenting && dt > 0) move(dt);
+  if (dt > 0) animate(dt);
+  renderer.render(scene, camera);
+});
+
+addEventListener('resize', () => {
+  camera.aspect = innerWidth / innerHeight;
+  camera.updateProjectionMatrix();
+  renderer.setSize(innerWidth, innerHeight);
+});
+</script>
+</body>
+</html>
